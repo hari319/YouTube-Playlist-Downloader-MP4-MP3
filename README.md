@@ -16,7 +16,7 @@ It is also prepared for GitHub publishing with:
 - `.gitattributes`
 - GitHub Actions Windows build workflow
 
-## Why `.venv` is in `.gitignore`
+## `.venv`
 
 `.venv` is machine-specific and should not be committed.
 Each user creates their own local virtual environment after cloning.
@@ -180,23 +180,3 @@ Saved file name format is the same display style used in the list/status:
 - YouTube behavior can change over time.
 - Use for personal/educational purposes and follow YouTube Terms.
 
-## GitHub upload (ready checklist)
-
-1. Initialize git repo (if not already):
-
-	git init
-
-2. Commit files:
-
-	git add .
-	git commit -m "Initial release: local app + Windows build + installer"
-
-3. Create GitHub repo and push:
-
-	git branch -M main
-	git remote add origin https://github.com/<your-username>/<your-repo>.git
-	git push -u origin main
-
-4. Optional release assets to upload under GitHub Releases:
-	- `dist\YouTube Playlist Downloader.exe`
-	- `dist\YouTubePlaylistDownloader-Setup.exe`
