@@ -1,10 +1,11 @@
 # YouTube Playlist Downloader (MP4 / MP3)
 
 Simple Python desktop app (Tkinter UI) to:
-- Paste a YouTube playlist link
+- Paste a YouTube playlist or single video link
 - Pick output format (MP4 or MP3)
-- See all available videos in the playlist
+- See all available videos from the playlist (or the single selected video)
 - Download either one selected video or all videos
+- Watch real-time progress in the Status panel (percentage, speed, ETA, and processing steps)
 
 This project now supports **both**:
 - Running locally from Python source (`python app.py`)
@@ -163,12 +164,16 @@ Without FFmpeg, if you choose MP3, the app falls back to audio-only download in 
 
 ## How to use the app
 
-1. Paste YouTube playlist URL in Playlist URL field.
+1. Paste YouTube playlist URL or single YouTube video URL in Playlist / Video URL field.
 2. Choose MP4 or MP3 from dropdown.
 3. Optionally choose output folder with Browse.
-4. Click Submit to load videos.
+4. Click Submit to load video(s).
 5. Select one or multiple videos (Ctrl/Shift + click) and use Download Selected, or use Download All.
-6. Watch progress in the Status panel.
+6. Watch progress in the Status panel:
+	- Download progress (%)
+	- Downloaded size / total size
+	- Speed and ETA
+	- Conversion/processing status (for example MP3 extraction/FFmpeg processing)
 
 Saved file name format is the same display style used in the list/status:
 

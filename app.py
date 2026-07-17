@@ -3,11 +3,17 @@ import re
 import shutil
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError
+
+
+class DownloadCancelled(Exception):
+    """Raised when user cancels an active download job."""
 
 
 class YouTubePlaylistDownloader:
@@ -19,9 +25,13 @@ class YouTubePlaylistDownloader:
         self.playlist_url_var = tk.StringVar()
         self.format_var = tk.StringVar(value="MP4")
         self.output_dir_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
+        self.live_progress_var = tk.StringVar(value="Ready.")
 
         self.video_entries = []
         self.video_map = {}
+        self.is_downloading = False
+        self.pause_event = threading.Event()
+        self.cancel_event = threading.Event()
 
         self._build_ui()
 
@@ -29,7 +39,7 @@ class YouTubePlaylistDownloader:
         top = ttk.Frame(self.root, padding=12)
         top.pack(fill=tk.X)
 
-        ttk.Label(top, text="Playlist URL:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=6)
+        ttk.Label(top, text="Playlist / Video URL:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=6)
         ttk.Entry(top, textvariable=self.playlist_url_var, width=70).grid(
             row=0, column=1, sticky="ew", padx=(0, 8), pady=6
         )
@@ -78,12 +88,22 @@ class YouTubePlaylistDownloader:
         self.clear_btn = ttk.Button(actions, text="Clear", command=self.clear_list)
         self.clear_btn.pack(side=tk.LEFT)
 
+        self.pause_resume_btn = ttk.Button(actions, text="Pause", command=self.toggle_pause, state=tk.DISABLED)
+        self.pause_resume_btn.pack(side=tk.LEFT, padx=(12, 8))
+
+        self.cancel_btn = ttk.Button(actions, text="Cancel", command=self.cancel_download, state=tk.DISABLED)
+        self.cancel_btn.pack(side=tk.LEFT)
+
         status_frame = ttk.LabelFrame(self.root, text="Status", padding=12)
         status_frame.pack(fill=tk.BOTH, expand=False, padx=12, pady=(0, 12))
 
         self.status_text = ScrolledText(status_frame, height=10, wrap=tk.WORD)
         self.status_text.pack(fill=tk.BOTH, expand=True)
         self.status_text.configure(state=tk.DISABLED)
+
+        ttk.Separator(status_frame, orient=tk.HORIZONTAL).pack(fill=tk.X, pady=(8, 6))
+        ttk.Label(status_frame, text="Live Progress:").pack(anchor="w")
+        ttk.Label(status_frame, textvariable=self.live_progress_var).pack(anchor="w", pady=(0, 2))
 
     def choose_output_folder(self) -> None:
         folder = filedialog.askdirectory(initialdir=self.output_dir_var.get() or os.path.expanduser("~"))
@@ -97,20 +117,18 @@ class YouTubePlaylistDownloader:
         self.status_text.see(tk.END)
         self.status_text.configure(state=tk.DISABLED)
 
+    def set_live_progress(self, message: str) -> None:
+        self.live_progress_var.set(message)
+
     def submit_playlist(self) -> None:
         raw_input = self.playlist_url_var.get().strip()
         url = self._extract_first_url(raw_input)
         if not url:
-            messagebox.showwarning("Missing URL", "Please enter a YouTube playlist URL.")
+            messagebox.showwarning("Missing URL", "Please enter a YouTube playlist or video URL.")
             return
 
         if not re.search(r"(youtube\.com|youtu\.be)", url, re.IGNORECASE):
             messagebox.showwarning("Invalid URL", "Please provide a valid YouTube URL.")
-            return
-
-        # Ensure this is a playlist URL (contains list=)
-        if "list=" not in url:
-            messagebox.showwarning("Invalid Playlist URL", "Please provide a YouTube playlist URL containing 'list='.")
             return
 
         # Normalize textbox value with cleaned URL for visibility.
@@ -118,7 +136,7 @@ class YouTubePlaylistDownloader:
 
         os.makedirs(self.output_dir_var.get(), exist_ok=True)
         self.set_buttons_state(fetching=True)
-        self.log("Fetching playlist videos...")
+        self.log("Fetching video(s)...")
 
         thread = threading.Thread(target=self._fetch_playlist_worker, args=(url,), daemon=True)
         thread.start()
@@ -138,30 +156,58 @@ class YouTubePlaylistDownloader:
         try:
             ydl_opts = {
                 "quiet": True,
-                "extract_flat": "in_playlist",
+                "extract_flat": True,
                 "skip_download": True,
             }
 
             with YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
 
-            entries = info.get("entries") or []
             videos = []
-            for item in entries:
-                if not item:
-                    continue
-                video_id = item.get("id")
-                title = item.get("title") or f"Untitled ({video_id})"
-                if video_id:
-                    display_name = f"{title} [{video_id}]"
+
+            entries = (info or {}).get("entries") or []
+            if entries:
+                for item in entries:
+                    if not item:
+                        continue
+                    video_id = item.get("id")
+                    title = item.get("title") or f"Untitled ({video_id or 'unknown'})"
+                    if video_id:
+                        video_url = item.get("url") or f"https://www.youtube.com/watch?v={video_id}"
+                        if not str(video_url).startswith("http"):
+                            video_url = f"https://www.youtube.com/watch?v={video_id}"
+                    else:
+                        video_url = item.get("webpage_url") or item.get("url") or url
+
+                    display_name = f"{title} [{video_id}]" if video_id else title
                     videos.append(
                         {
-                            "id": video_id,
+                            "id": video_id or "unknown",
                             "title": title,
                             "display_name": display_name,
-                            "url": f"https://www.youtube.com/watch?v={video_id}",
+                            "url": video_url,
                         }
                     )
+            else:
+                video_id = info.get("id") if info else None
+                title = (info.get("title") if info else None) or f"Untitled ({video_id or 'unknown'})"
+                video_url = (
+                    (info.get("webpage_url") if info else None)
+                    or (info.get("url") if info else None)
+                    or url
+                )
+                if video_id and (not str(video_url).startswith("http") or "youtube" not in str(video_url)):
+                    video_url = f"https://www.youtube.com/watch?v={video_id}"
+
+                display_name = f"{title} [{video_id}]" if video_id else title
+                videos.append(
+                    {
+                        "id": video_id or "unknown",
+                        "title": title,
+                        "display_name": display_name,
+                        "url": video_url,
+                    }
+                )
 
             self.root.after(0, lambda: self._on_playlist_loaded(videos))
         except Exception as ex:  # noqa: BLE001
@@ -207,6 +253,10 @@ class YouTubePlaylistDownloader:
             self.download_all_btn.configure(state=tk.NORMAL if self.video_entries else tk.DISABLED)
 
     def clear_list(self) -> None:
+        if self.is_downloading:
+            messagebox.showinfo("Download in progress", "Please cancel the current download before clearing the list.")
+            return
+
         self.video_entries = []
         self.video_map = {}
         self.video_listbox.delete(0, tk.END)
@@ -215,6 +265,10 @@ class YouTubePlaylistDownloader:
         self.log("Cleared video list.")
 
     def download_selected(self) -> None:
+        if self.is_downloading:
+            messagebox.showinfo("Download in progress", "A download is already running.")
+            return
+
         selection = self.video_listbox.curselection()
         if not selection:
             messagebox.showinfo("No Selection", "Please select one or more videos from the list.")
@@ -225,18 +279,61 @@ class YouTubePlaylistDownloader:
         if not videos:
             return
 
-        self.log(f"Starting download for {len(videos)} selected video(s)...")
-        self.set_buttons_state(fetching=True)
-        threading.Thread(target=self._download_worker, args=(videos,), daemon=True).start()
+        self._start_download(videos, f"Starting download for {len(videos)} selected video(s)...")
 
     def download_all(self) -> None:
+        if self.is_downloading:
+            messagebox.showinfo("Download in progress", "A download is already running.")
+            return
+
         if not self.video_entries:
             messagebox.showinfo("No Videos", "No videos available to download.")
             return
 
-        self.log("Starting download of all videos...")
+        self._start_download(self.video_entries, "Starting download of all videos...")
+
+    def _start_download(self, videos: list[dict], message: str) -> None:
+        self.log(message)
+        self.is_downloading = True
+        self.pause_event.clear()
+        self.cancel_event.clear()
         self.set_buttons_state(fetching=True)
-        threading.Thread(target=self._download_worker, args=(self.video_entries,), daemon=True).start()
+        self.pause_resume_btn.configure(text="Pause")
+        self._set_download_controls(active=True)
+        threading.Thread(target=self._download_worker, args=(videos,), daemon=True).start()
+
+    def _set_download_controls(self, active: bool) -> None:
+        if active:
+            self.pause_resume_btn.configure(state=tk.NORMAL)
+            self.cancel_btn.configure(state=tk.NORMAL)
+        else:
+            self.pause_resume_btn.configure(state=tk.DISABLED, text="Pause")
+            self.cancel_btn.configure(state=tk.DISABLED)
+
+    def toggle_pause(self) -> None:
+        if not self.is_downloading:
+            return
+
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_resume_btn.configure(text="Pause")
+            self.log("Resumed download.")
+            self.set_live_progress("Download resumed.")
+        else:
+            self.pause_event.set()
+            self.pause_resume_btn.configure(text="Resume")
+            self.log("Download paused.")
+            self.set_live_progress("Download paused. Click Resume to continue.")
+
+    def cancel_download(self) -> None:
+        if not self.is_downloading:
+            return
+
+        self.cancel_event.set()
+        self.pause_event.clear()
+        self.pause_resume_btn.configure(text="Pause")
+        self.log("Cancelling download...")
+        self.set_live_progress("Cancelling current download...")
 
     def _download_worker(self, videos: list[dict]) -> None:
         output_dir = self.output_dir_var.get().strip()
@@ -257,27 +354,66 @@ class YouTubePlaylistDownloader:
                 )
 
             for idx, video in enumerate(videos, start=1):
+                if self.cancel_event.is_set():
+                    raise DownloadCancelled("Cancelled by user")
+
+                self._wait_if_paused(video["display_name"], idx, total)
+
                 self.root.after(
                     0,
                     lambda i=idx, t=total, n=video["display_name"]: self.log(f"[{i}/{t}] Downloading: {n}"),
                 )
+                self.root.after(
+                    0,
+                    lambda i=idx, t=total, n=video["display_name"]: self.set_live_progress(
+                        f"[{i}/{t}] {n}: Starting..."
+                    ),
+                )
+
+                progress_hook = self._build_progress_hook(video["display_name"], idx, total)
+                postprocessor_hook = self._build_postprocessor_hook(video["display_name"], idx, total)
                 ydl_opts = self._ydl_download_options(
                     output_dir,
                     selected_format,
                     ffmpeg_available,
                     ffmpeg_location,
+                    progress_hook,
+                    postprocessor_hook,
                 )
                 with YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([video["url"]])
+                    try:
+                        ydl.download([video["url"]])
+                    except DownloadCancelled:
+                        raise
+                    except DownloadError as ex:
+                        if self.cancel_event.is_set():
+                            raise DownloadCancelled("Cancelled by user") from ex
+                        raise
+                    except Exception as ex:  # noqa: BLE001
+                        if self.cancel_event.is_set():
+                            raise DownloadCancelled("Cancelled by user") from ex
+                        raise
+
+                if self.cancel_event.is_set():
+                    raise DownloadCancelled("Cancelled by user")
 
                 self.root.after(0, lambda n=video["display_name"]: self.log(f"Completed: {n}"))
 
             self.root.after(0, lambda: self.log("All requested downloads completed."))
+            self.root.after(0, lambda: self.set_live_progress("All requested downloads completed."))
+        except DownloadCancelled:
+            self.root.after(0, lambda: self.log("Download cancelled by user."))
+            self.root.after(0, lambda: self.set_live_progress("Download cancelled."))
         except Exception as ex:  # noqa: BLE001
             self.root.after(0, lambda err=str(ex): self.log(f"Download error: {err}"))
+            self.root.after(0, lambda err=str(ex): self.set_live_progress(f"Download error: {err}"))
             self.root.after(0, lambda err=str(ex): messagebox.showerror("Download Error", err))
         finally:
+            self.is_downloading = False
+            self.pause_event.clear()
+            self.cancel_event.clear()
             self.root.after(0, lambda: self.set_buttons_state(fetching=False))
+            self.root.after(0, lambda: self._set_download_controls(active=False))
 
     @staticmethod
     def _resolve_ffmpeg_location() -> str | None:
@@ -313,6 +449,8 @@ class YouTubePlaylistDownloader:
         selected_format: str,
         ffmpeg_available: bool,
         ffmpeg_location: str | None,
+        progress_hook=None,
+        postprocessor_hook=None,
     ) -> dict:
 
         base_opts = {
@@ -326,6 +464,12 @@ class YouTubePlaylistDownloader:
 
         if ffmpeg_location:
             base_opts["ffmpeg_location"] = ffmpeg_location
+
+        if progress_hook:
+            base_opts["progress_hooks"] = [progress_hook]
+
+        if postprocessor_hook:
+            base_opts["postprocessor_hooks"] = [postprocessor_hook]
 
         if selected_format == "MP3":
             if not ffmpeg_available:
@@ -365,6 +509,119 @@ class YouTubePlaylistDownloader:
                 )
 
         return base_opts
+
+    def _build_progress_hook(self, video_name: str, index: int, total: int):
+        state = {"last_percent": -5, "last_ts": 0.0}
+
+        def hook(data: dict) -> None:
+            if self.cancel_event.is_set():
+                raise DownloadCancelled("Cancelled by user")
+
+            while self.pause_event.is_set() and not self.cancel_event.is_set():
+                self.root.after(
+                    0,
+                    lambda i=index, t=total, n=video_name: self.set_live_progress(
+                        f"[{i}/{t}] {n}: Paused. Click Resume to continue."
+                    ),
+                )
+                time.sleep(0.2)
+
+            if self.cancel_event.is_set():
+                raise DownloadCancelled("Cancelled by user")
+
+            status = data.get("status")
+            if status == "downloading":
+                now = time.time()
+                downloaded = data.get("downloaded_bytes") or 0
+                total_bytes = data.get("total_bytes") or data.get("total_bytes_estimate")
+                speed = data.get("speed")
+                eta = data.get("eta")
+
+                if total_bytes:
+                    percent = int((downloaded / total_bytes) * 100)
+                    should_log = percent >= state["last_percent"] + 5 or (now - state["last_ts"]) >= 2
+                    if should_log:
+                        message = (
+                            f"[{index}/{total}] {video_name}: {percent}% "
+                            f"({self._format_bytes(downloaded)}/{self._format_bytes(total_bytes)})"
+                        )
+                        if speed:
+                            message += f", {self._format_bytes(speed)}/s"
+                        if eta is not None:
+                            message += f", ETA {self._format_eta(eta)}"
+
+                        self.root.after(0, lambda m=message: self.set_live_progress(m))
+                        state["last_percent"] = percent
+                        state["last_ts"] = now
+                else:
+                    # Unknown total size: log periodic bytes downloaded.
+                    if (now - state["last_ts"]) >= 2:
+                        message = f"[{index}/{total}] {video_name}: Downloaded {self._format_bytes(downloaded)}"
+                        if speed:
+                            message += f", {self._format_bytes(speed)}/s"
+                        self.root.after(0, lambda m=message: self.set_live_progress(m))
+                        state["last_ts"] = now
+
+            elif status == "finished":
+                self.root.after(
+                    0,
+                    lambda: self.set_live_progress(f"[{index}/{total}] {video_name}: Download finished, processing..."),
+                )
+
+        return hook
+
+    def _wait_if_paused(self, video_name: str, index: int, total: int) -> None:
+        while self.pause_event.is_set() and not self.cancel_event.is_set():
+            self.root.after(
+                0,
+                lambda i=index, t=total, n=video_name: self.set_live_progress(
+                    f"[{i}/{t}] {n}: Paused. Click Resume to continue."
+                ),
+            )
+            time.sleep(0.2)
+
+        if self.cancel_event.is_set():
+            raise DownloadCancelled("Cancelled by user")
+
+    def _build_postprocessor_hook(self, video_name: str, index: int, total: int):
+        def hook(data: dict) -> None:
+            status = data.get("status")
+            postprocessor = data.get("postprocessor")
+            if status == "started":
+                if postprocessor:
+                    self.root.after(
+                        0,
+                        lambda p=postprocessor: self.set_live_progress(
+                            f"[{index}/{total}] {video_name}: Processing with {p}..."
+                        ),
+                    )
+            elif status == "finished":
+                self.root.after(0, lambda: self.set_live_progress(f"[{index}/{total}] {video_name}: Processing complete."))
+
+        return hook
+
+    @staticmethod
+    def _format_bytes(value: float | int | None) -> str:
+        if value is None:
+            return "?"
+
+        num = float(value)
+        units = ["B", "KB", "MB", "GB", "TB"]
+        for unit in units:
+            if num < 1024 or unit == units[-1]:
+                return f"{num:.1f} {unit}" if unit != "B" else f"{int(num)} {unit}"
+            num /= 1024
+
+        return f"{num:.1f} TB"
+
+    @staticmethod
+    def _format_eta(seconds: float | int) -> str:
+        secs = max(0, int(seconds))
+        minutes, sec = divmod(secs, 60)
+        hours, minute = divmod(minutes, 60)
+        if hours:
+            return f"{hours:02d}:{minute:02d}:{sec:02d}"
+        return f"{minute:02d}:{sec:02d}"
 
 
 def main() -> None:

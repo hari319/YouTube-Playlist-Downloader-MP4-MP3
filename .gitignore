@@ -12,6 +12,7 @@ env/
 build/ffmpeg-*.zip
 build/ffmpeg-extracted/
 dist/
+build/
 *.spec
 
 # VS Code/editor
