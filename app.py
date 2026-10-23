@@ -105,11 +105,25 @@ class YouTubePlaylistDownloader:
         ttk.Label(status_frame, text="Live Progress:").pack(anchor="w")
         ttk.Label(status_frame, textvariable=self.live_progress_var).pack(anchor="w", pady=(0, 2))
 
+    def _get_sanitized_output_dir(self) -> str:
+        raw = self.output_dir_var.get().strip()
+        if not raw:
+            default_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+            self.output_dir_var.set(default_dir)
+            return default_dir
+
+        normalized = os.path.abspath(os.path.expanduser(raw))
+        if normalized != raw:
+            self.output_dir_var.set(normalized)
+        return normalized
+
     def choose_output_folder(self) -> None:
-        folder = filedialog.askdirectory(initialdir=self.output_dir_var.get() or os.path.expanduser("~"))
+        current = self._get_sanitized_output_dir()
+        folder = filedialog.askdirectory(initialdir=current or os.path.expanduser("~"))
         if folder:
-            self.output_dir_var.set(folder)
-            self.log(f"Output directory set to: {folder}")
+            normalized = os.path.abspath(folder)
+            self.output_dir_var.set(normalized)
+            self.log(f"Output directory set to: {normalized}")
 
     def log(self, message: str) -> None:
         self.status_text.configure(state=tk.NORMAL)
@@ -134,7 +148,12 @@ class YouTubePlaylistDownloader:
         # Normalize textbox value with cleaned URL for visibility.
         self.playlist_url_var.set(url)
 
-        os.makedirs(self.output_dir_var.get(), exist_ok=True)
+        output_dir = self._get_sanitized_output_dir()
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError:
+            pass
+
         self.set_buttons_state(fetching=True)
         self.log("Fetching video(s)...")
 
@@ -336,14 +355,29 @@ class YouTubePlaylistDownloader:
         self.set_live_progress("Cancelling current download...")
 
     def _download_worker(self, videos: list[dict]) -> None:
-        output_dir = self.output_dir_var.get().strip()
+        output_dir = self._get_sanitized_output_dir()
         selected_format = self.format_var.get().upper().strip()
         ffmpeg_location = self._resolve_ffmpeg_location()
         ffmpeg_available = ffmpeg_location is not None
 
         try:
             os.makedirs(output_dir, exist_ok=True)
+            # Verify directory is writable
+            test_file = os.path.join(output_dir, f".perm_check_{os.getpid()}_{int(time.time()*1000)}.tmp")
+            try:
+                with open(test_file, "w") as f:
+                    f.write("ok")
+                os.remove(test_file)
+            except Exception as write_err:
+                err_msg = f"Save folder is not writable ({output_dir}): {write_err}"
+                self.root.after(0, lambda: self.log(f"Error: {err_msg}"))
+                self.root.after(0, lambda: self.set_live_progress(f"Error: {err_msg}"))
+                self.root.after(0, lambda: messagebox.showerror("Save Directory Error", err_msg))
+                return
+
             total = len(videos)
+            completed_count = 0
+            failed_count = 0
 
             if selected_format == "MP3" and not ffmpeg_available:
                 self.root.after(
@@ -380,27 +414,64 @@ class YouTubePlaylistDownloader:
                     progress_hook,
                     postprocessor_hook,
                 )
-                with YoutubeDL(ydl_opts) as ydl:
-                    try:
-                        ydl.download([video["url"]])
-                    except DownloadCancelled:
-                        raise
-                    except DownloadError as ex:
-                        if self.cancel_event.is_set():
-                            raise DownloadCancelled("Cancelled by user") from ex
-                        raise
-                    except Exception as ex:  # noqa: BLE001
-                        if self.cancel_event.is_set():
-                            raise DownloadCancelled("Cancelled by user") from ex
-                        raise
 
-                if self.cancel_event.is_set():
-                    raise DownloadCancelled("Cancelled by user")
+                try:
+                    with YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(video["url"], download=True)
 
-                self.root.after(0, lambda n=video["display_name"]: self.log(f"Completed: {n}"))
+                    if self.cancel_event.is_set():
+                        raise DownloadCancelled("Cancelled by user")
 
-            self.root.after(0, lambda: self.log("All requested downloads completed."))
-            self.root.after(0, lambda: self.set_live_progress("All requested downloads completed."))
+                    # Verify that output file actually exists on disk
+                    saved_files = []
+                    if info:
+                        for d in info.get("requested_downloads") or []:
+                            fp = d.get("filepath")
+                            if fp and os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                                saved_files.append(fp)
+                        if not saved_files:
+                            fn = info.get("_filename")
+                            if fn and os.path.isfile(fn) and os.path.getsize(fn) > 0:
+                                saved_files.append(fn)
+
+                    if not saved_files:
+                        raise RuntimeError("No media file was created on disk after download.")
+
+                    completed_count += 1
+                    saved_basename = os.path.basename(saved_files[0])
+                    self.root.after(
+                        0,
+                        lambda n=video["display_name"], f=saved_basename: self.log(f"Completed: {n} -> {f}"),
+                    )
+                except DownloadCancelled:
+                    raise
+                except Exception as ex:  # noqa: BLE001
+                    if self.cancel_event.is_set():
+                        raise DownloadCancelled("Cancelled by user") from ex
+                    failed_count += 1
+                    err_clean = str(ex).replace("\n", " ").strip()
+                    if len(err_clean) > 140:
+                        err_clean = err_clean[:137] + "..."
+                    self.root.after(
+                        0,
+                        lambda i=idx, t=total, n=video["display_name"], err=err_clean: self.log(
+                            f"[{i}/{t}] Failed: {n} ({err})"
+                        ),
+                    )
+                    self.root.after(
+                        0,
+                        lambda n=video["display_name"]: self.set_live_progress(f"Failed: {n}"),
+                    )
+
+            if failed_count == 0:
+                summary_msg = f"All {completed_count} requested download(s) completed successfully."
+            elif completed_count > 0:
+                summary_msg = f"Finished with issues: {completed_count} completed, {failed_count} failed."
+            else:
+                summary_msg = f"Download batch failed: 0/{total} completed ({failed_count} failed)."
+
+            self.root.after(0, lambda m=summary_msg: self.log(m))
+            self.root.after(0, lambda m=summary_msg: self.set_live_progress(m))
         except DownloadCancelled:
             self.root.after(0, lambda: self.log("Download cancelled by user."))
             self.root.after(0, lambda: self.set_live_progress("Download cancelled."))
@@ -436,10 +507,11 @@ class YouTubePlaylistDownloader:
         search_roots.append(os.path.dirname(os.path.abspath(__file__)))
 
         for root in search_roots:
-            ffmpeg_bin = os.path.join(root, "ffmpeg", "bin")
-            ffmpeg_exe = os.path.join(ffmpeg_bin, "ffmpeg.exe")
-            if os.path.exists(ffmpeg_exe):
-                return ffmpeg_bin
+            for rel_bin in [os.path.join("ffmpeg", "bin"), os.path.join("dist", "ffmpeg", "bin")]:
+                ffmpeg_bin = os.path.join(root, rel_bin)
+                ffmpeg_exe = os.path.join(ffmpeg_bin, "ffmpeg.exe")
+                if os.path.exists(ffmpeg_exe):
+                    return ffmpeg_bin
 
         return None
 
@@ -457,10 +529,18 @@ class YouTubePlaylistDownloader:
             "outtmpl": os.path.join(output_dir, "%(title)s [%(id)s].%(ext)s"),
             "restrictfilenames": False,
             "noplaylist": True,
-            "ignoreerrors": True,
+            "ignoreerrors": False,
             "quiet": True,
             "no_warnings": True,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["android", "web"],
+                }
+            },
         }
+
+        if shutil.which("node"):
+            base_opts["js_runtimes"] = {"node": {}}
 
         if ffmpeg_location:
             base_opts["ffmpeg_location"] = ffmpeg_location

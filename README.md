@@ -138,11 +138,11 @@ The installer includes:
 ## FFmpeg behavior
 
 - Local Python run:
-	- Uses system FFmpeg if available on PATH
+	- Uses system FFmpeg if available on PATH or bundled at `dist\ffmpeg\bin`
 	- If not available, MP3 falls back to audio-only original format
 - Built Windows app / installer:
 	- Build script bundles FFmpeg automatically
-	- App auto-detects bundled FFmpeg in `ffmpeg\bin`
+	- App auto-detects bundled FFmpeg in `ffmpeg\bin` or `dist\ffmpeg\bin`
 
 ### Optional: install FFmpeg globally on Windows
 
